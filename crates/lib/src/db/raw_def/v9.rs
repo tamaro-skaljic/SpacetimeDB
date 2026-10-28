@@ -563,6 +563,9 @@ pub enum Lifecycle {
     OnConnect,
     /// The reducer will be invoked when a client disconnects.
     OnDisconnect,
+    /// The reducer will be invoked once for each call of `disconnect`,
+    /// with a `Disconnected` and, optionally, the payload that the call passed.
+    DisconnectClient,
 }
 
 /// A procedure definition.

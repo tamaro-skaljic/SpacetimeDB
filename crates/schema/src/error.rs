@@ -182,6 +182,14 @@ pub enum ValidationError {
     InvalidHttpRoutePath { path: RawIdentifier },
     #[error("HTTP route refers to unknown HTTP handler `{handler}`")]
     MissingHttpHandler { handler: RawIdentifier },
+    #[error(
+        "`disconnect_client` reducer `{reducer_name}` takes {actual}; \
+         declare it to take a `Disconnected` and, optionally, one payload of any type after it"
+    )]
+    IncorrectDisconnectClientParams {
+        reducer_name: RawIdentifier,
+        actual: PrettyAlgebraicType,
+    },
     #[error("lifecycle event {lifecycle:?} without reducer")]
     LifecycleWithoutReducer { lifecycle: Lifecycle },
     #[error("lifecycle event {lifecycle:?} assigned multiple reducers")]

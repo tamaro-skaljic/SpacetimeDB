@@ -11,9 +11,12 @@ use spacetimedb_lib::db::default_element_ordering::{product_type_has_default_ord
 use spacetimedb_lib::db::raw_def::v10::{reducer_default_err_return_type, reducer_default_ok_return_type};
 use spacetimedb_lib::db::raw_def::v9::RawViewDefV9;
 use spacetimedb_lib::db::view::{extract_view_return_product_type_ref, ViewKind};
+use spacetimedb_lib::disconnect::Disconnected;
 use spacetimedb_lib::ProductType;
 use spacetimedb_primitives::col_list;
-use spacetimedb_sats::{bsatn::de::Deserializer, de::DeserializeSeed, WithTypespace};
+use spacetimedb_sats::typespace::TypespaceBuilder;
+use spacetimedb_sats::{bsatn::de::Deserializer, de::DeserializeSeed, SpacetimeType, WithTypespace};
+use std::any::TypeId;
 
 /// Validate a `RawModuleDefV9` and convert it into a `ModuleDef`,
 /// or return a stream of errors if the definition is invalid.
@@ -368,6 +371,11 @@ impl ModuleValidatorV9<'_> {
                     arg_name,
                 });
 
+        let lifecycle_params = match lifecycle {
+            Some(Lifecycle::DisconnectClient) => self.core.validate_disconnect_client_params(&name, &params),
+            _ => Ok(()),
+        };
+
         // Reducers share the "function namespace" with procedures.
         // Uniqueness is validated in a later pass, in `check_function_names_are_unique`.
         let name = identifier(name);
@@ -381,7 +389,8 @@ impl ModuleValidatorV9<'_> {
                 Some(_) => Err(ValidationError::DuplicateLifecycle { lifecycle }.into()),
             })
             .transpose();
-        let (reducer_name, params_for_generate, lifecycle) = (name, params_for_generate, lifecycle).combine_errors()?;
+        let (reducer_name, params_for_generate, lifecycle, ()) =
+            (name, params_for_generate, lifecycle, lifecycle_params).combine_errors()?;
         let name = ReducerName::new(reducer_name.clone());
         let def = ReducerDef {
             name: name.clone(),
@@ -618,6 +627,30 @@ pub(crate) struct CoreValidator<'a> {
     pub(crate) case_policy: ValidationCase,
 
     pub(crate) explicit_names: ExplicitNamesLookup,
+}
+
+/// `Disconnected`'s type with every reference inlined, as `resolve_refs` gives a module's version of it.
+fn disconnected_type() -> AlgebraicType {
+    /// Inlines every type instead of registering it by name,
+    /// which suits `Disconnected` because it isn't recursive.
+    struct InliningTypespace;
+
+    impl TypespaceBuilder for InliningTypespace {
+        fn add(
+            &mut self,
+            _typeid: TypeId,
+            _name: Option<&'static str>,
+            make_ty: impl FnOnce(&mut Self) -> AlgebraicType,
+        ) -> AlgebraicType {
+            make_ty(self)
+        }
+    }
+
+    let ty = Disconnected::make_type(&mut InliningTypespace);
+
+    assert!(ty.is_product());
+
+    ty
 }
 
 pub(crate) fn identifier(raw: RawIdentifier) -> Result<Identifier> {
@@ -891,6 +924,41 @@ impl CoreValidator<'_> {
             }
             Some(_) => Err(ValidationError::DuplicateLifecycle { lifecycle }.into()),
         }
+    }
+
+    /// Checks that a `disconnect_client` reducer takes a `Disconnected` and, optionally, one payload,
+    /// because the host calls it with exactly these arguments.
+    pub(crate) fn validate_disconnect_client_params(
+        &self,
+        reducer_name: &RawIdentifier,
+        params: &ProductType,
+    ) -> Result<()> {
+        let params_count = params.elements.len() as u64;
+
+        let first_param_is_disconnected = params
+            .elements
+            .first()
+            .is_some_and(|first| self.resolves_to_disconnected(&first.algebraic_type));
+
+        if first_param_is_disconnected && params_count <= 2 {
+            assert!(params_count >= 1);
+
+            return Ok(());
+        }
+
+        Err(ValidationError::IncorrectDisconnectClientParams {
+            reducer_name: reducer_name.clone(),
+            actual: params.clone().into(),
+        }
+        .into())
+    }
+
+    fn resolves_to_disconnected(&self, ty: &AlgebraicType) -> bool {
+        // A reference that doesn't resolve is reported elsewhere; here, it just isn't a `Disconnected`.
+        self.typespace
+            .with_type(ty)
+            .resolve_refs()
+            .is_ok_and(|resolved| resolved == disconnected_type())
     }
 
     pub(crate) fn validate_schedule_def(
@@ -1694,6 +1762,7 @@ mod tests {
     use spacetimedb_data_structures::expect_error_matching;
     use spacetimedb_lib::db::raw_def::v9::{btree, direct, hash};
     use spacetimedb_lib::db::raw_def::*;
+    use spacetimedb_lib::disconnect::Disconnected;
     use spacetimedb_lib::ScheduleAt;
     use spacetimedb_primitives::{ColId, ColList, ColSet};
     use spacetimedb_sats::{AlgebraicType, AlgebraicTypeRef, AlgebraicValue, ProductType, SumValue};
@@ -2340,6 +2409,45 @@ mod tests {
 
         expect_error_matching!(result, ValidationError::DuplicateLifecycle { lifecycle } => {
             lifecycle == &Lifecycle::Init
+        });
+    }
+
+    #[test]
+    fn disconnect_client_taking_disconnected_is_valid() {
+        let mut builder = RawModuleDefV9Builder::new();
+
+        let disconnected = builder.add_type::<Disconnected>();
+
+        builder.add_reducer(
+            "on_disconnect_client",
+            ProductType::from([("disconnected", disconnected)]),
+            Some(Lifecycle::DisconnectClient),
+        );
+
+        let def: ModuleDef = builder
+            .finish()
+            .try_into()
+            .expect("a `disconnect_client` reducer may take only `Disconnected`");
+
+        let reducer_name = expect_identifier("on_disconnect_client");
+
+        assert_eq!(def.reducers[&reducer_name].lifecycle, Some(Lifecycle::DisconnectClient));
+    }
+
+    #[test]
+    fn disconnect_client_taking_nothing_is_rejected() {
+        let mut builder = RawModuleDefV9Builder::new();
+
+        builder.add_reducer(
+            "on_disconnect_client",
+            ProductType::unit(),
+            Some(Lifecycle::DisconnectClient),
+        );
+
+        let result: Result<ModuleDef> = builder.finish().try_into();
+
+        expect_error_matching!(result, ValidationError::IncorrectDisconnectClientParams { reducer_name, actual } => {
+            &reducer_name[..] == "on_disconnect_client" && actual.0 == ProductType::unit().into()
         });
     }
 

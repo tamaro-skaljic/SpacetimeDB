@@ -239,13 +239,19 @@ pub fn validate(def: RawModuleDefV10) -> Result<ModuleDef> {
                             .resolve_function_ident(lifecycle_def.function_name.clone())?,
                     );
 
-                    let (pos, _) = reducers_vec
+                    let (pos, (_, reducer)) = reducers_vec
                         .iter()
                         .enumerate()
                         .find(|(_, (_, r))| r.name == function_name)
                         .ok_or_else(|| ValidationError::LifecycleWithoutReducer {
                             lifecycle: lifecycle_def.lifecycle_spec,
                         })?;
+
+                    if lifecycle_def.lifecycle_spec == Lifecycle::DisconnectClient {
+                        validator
+                            .core
+                            .validate_disconnect_client_params(&lifecycle_def.function_name, &reducer.params)?;
+                    }
 
                     let reducer_id = ReducerId(pos as u32);
 
@@ -1433,6 +1439,7 @@ mod tests {
     use spacetimedb_lib::db::raw_def::v9::{btree, direct, hash};
     use spacetimedb_lib::db::raw_def::*;
     use spacetimedb_lib::db::view::QUERY_VIEW_RETURN_TAG;
+    use spacetimedb_lib::disconnect::Disconnected;
     use spacetimedb_lib::hash_bytes;
     use spacetimedb_lib::http::Method as HttpMethod;
     use spacetimedb_lib::ScheduleAt;
@@ -2557,6 +2564,79 @@ mod tests {
 
         expect_error_matching!(result, ValidationError::DuplicateLifecycle { lifecycle } => {
             lifecycle == &Lifecycle::Init
+        });
+    }
+
+    fn module_with_disconnect_client(
+        params: impl FnOnce(&mut RawModuleDefV10Builder) -> ProductType,
+    ) -> Result<ModuleDef> {
+        let mut builder = RawModuleDefV10Builder::new();
+
+        let params = params(&mut builder);
+
+        builder.add_lifecycle_reducer(Lifecycle::DisconnectClient, "on_disconnect_client", params);
+
+        builder.finish().try_into()
+    }
+
+    #[test]
+    fn disconnect_client_taking_disconnected_is_valid() {
+        let def = module_with_disconnect_client(|builder| {
+            ProductType::from([("disconnected", builder.add_type::<Disconnected>())])
+        })
+        .expect("a `disconnect_client` reducer may take only `Disconnected`");
+
+        let reducer_name = expect_identifier("on_disconnect_client");
+
+        assert_eq!(def.reducers[&reducer_name].lifecycle, Some(Lifecycle::DisconnectClient));
+    }
+
+    #[test]
+    fn disconnect_client_taking_disconnected_and_a_payload_is_valid() {
+        let def = module_with_disconnect_client(|builder| {
+            ProductType::from([
+                ("disconnected", builder.add_type::<Disconnected>()),
+                ("reason", AlgebraicType::String),
+            ])
+        })
+        .expect("a `disconnect_client` reducer may take a payload after `Disconnected`");
+
+        let reducer_name = expect_identifier("on_disconnect_client");
+
+        assert_eq!(def.reducers[&reducer_name].lifecycle, Some(Lifecycle::DisconnectClient));
+    }
+
+    #[test]
+    fn disconnect_client_taking_nothing_is_rejected() {
+        let result = module_with_disconnect_client(|_| ProductType::unit());
+
+        expect_error_matching!(result, ValidationError::IncorrectDisconnectClientParams { reducer_name, actual } => {
+            &reducer_name[..] == "on_disconnect_client" && actual.0 == ProductType::unit().into()
+        });
+    }
+
+    #[test]
+    fn disconnect_client_taking_another_type_first_is_rejected() {
+        let result = module_with_disconnect_client(|_| ProductType::from([("reason", AlgebraicType::String)]));
+
+        expect_error_matching!(result, ValidationError::IncorrectDisconnectClientParams { reducer_name, actual } => {
+            &reducer_name[..] == "on_disconnect_client"
+                && actual.0 == ProductType::from([("reason", AlgebraicType::String)]).into()
+        });
+    }
+
+    #[test]
+    fn disconnect_client_taking_two_payloads_is_rejected() {
+        let result = module_with_disconnect_client(|builder| {
+            ProductType::from([
+                ("disconnected", builder.add_type::<Disconnected>()),
+                ("reason", AlgebraicType::String),
+                ("banned_minutes", AlgebraicType::U32),
+            ])
+        });
+
+        expect_error_matching!(result, ValidationError::IncorrectDisconnectClientParams { reducer_name, .. } => {
+            &reducer_name[..] == "on_disconnect_client"
         });
     }
 

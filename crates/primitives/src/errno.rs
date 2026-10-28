@@ -35,6 +35,14 @@ macro_rules! errnos {
                 "ABI call can only be made while within a read-only transaction"
             ),
             HTTP_ERROR(21, "The HTTP request failed"),
+            DISCONNECT_ONGOING(
+                22,
+                "Can't disconnect clients inside `disconnect_client` or `client_disconnected`"
+            ),
+            DISCONNECT_OWN_CONNECTION(
+                23,
+                "Can't disconnect the connection that `client_connected` sets up; return an error instead"
+            ),
         );
     };
 }
